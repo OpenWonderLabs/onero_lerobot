@@ -1,0 +1,38 @@
+src/onero_a1_lerobot/cli/replay_episode.py
+  s_e639af175102b6::t_41ddd17cfdefbb 30-34,42,44,48-59,61,93-94,98-100,111-114,116,119
+  s_e639af175102b6::t_d8dc89bec334af 35,43
+  s_e639af175102b6::t_b822976c670b38 41,115
+README.md
+  s_e639af175102b6::t_043e7fcc588c22 72-73
+docs/usage_usb_cameras.md
+  s_e639af175102b6::t_179827fbf4404e 306-307
+src/onero_a1_lerobot/replay_alignment.py
+  s_e639af175102b6::t_d8dc89bec334af 38,51-52,115-120
+  s_e639af175102b6::t_043e7fcc588c22 88-91
+  s_e639af175102b6::t_6375a9fdb8728e 1-21,24-37,39-50,53-66,68-87,92-114,122-135,137-149,153-158,175-182,186-187,194-196,218-223
+  s_e639af175102b6::t_b822976c670b38 22-23,67,121,136,150-152,159-174,183-185,188-193,197-217
+README_zh.md
+  s_e639af175102b6::t_043e7fcc588c22 72-73
+docs/armsdk_single_arm_follow_design.md
+  s_e639af175102b6::t_179827fbf4404e 43
+docs/usage_sdk_follow.md
+  s_e639af175102b6::t_9ab4af2f18cc98 571-575
+  s_e639af175102b6::t_043e7fcc588c22 555-565,567-568,576-577
+  s_e639af175102b6::t_d8dc89bec334af 566,569-570
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.4",
+  "base_commit_sha": "9b51a0b7eb27bedf6c27309846324e0c14738ecc",
+  "prompts": {},
+  "sessions": {
+    "s_e639af175102b6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0cd59-ea17-7410-a4f1-0bc88373a386",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "yangxiao <yangxiao@wondertechlabs.com>"
+    }
+  }
+}
