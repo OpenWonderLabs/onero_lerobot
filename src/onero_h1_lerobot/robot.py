@@ -598,6 +598,10 @@ class OneroH1Robot(Robot):
                 clipped.get("right_gripper.pos", 0.0),
             )
 
+        # Active homogeneous teleop: publish the latest lift/base/reset code
+        # received from the remapped leader stream, keeping one command path.
+        client.publish_pending_joystick_codes()
+
         if self.config.use_lift and "lift.pos" in clipped:
             client.publish_lift(clipped["lift.pos"])
 
@@ -619,9 +623,11 @@ class OneroH1Robot(Robot):
     def enter_teleop_mode(self) -> None:
         """Put both arms into teleop state and wait for them to settle.
 
-        The ``20`` handshake is published on ``/joystick_info``; a short delay
-        then gives the arms time to enter teleop mode before the control loop
-        starts, matching LeRobot's non-interactive startup.
+        The ``20`` handshake is published to ``/joystick_info`` (follower) and,
+        in active leader mode, to the remapped ``/leader/joystick_info``
+        (leader). A short delay then gives the arms time to enter teleop mode
+        before the control loop starts, matching LeRobot's non-interactive
+        startup.
         """
         if self._teleop_mode_active:
             return

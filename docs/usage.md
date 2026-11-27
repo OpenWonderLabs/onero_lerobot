@@ -275,8 +275,9 @@ PY
 | `--no-cameras` | 关闭 | 仅录制状态和 action |
 | `--teleop-type` | `homogeneous` | 遥操类型：`homogeneous`（主从同构）或 `vr` |
 | `--passive` | 关闭 | 被动录制，不下发控制指令 |
-| `--no-gripper-action` | 关闭 | 不发布夹爪指令，仍保留 16 维特征 |
 | `--root` | `~/lerobot_datasets`（Shell 脚本） | 数据集存储根目录，脚本会覆盖 `HF_LEROBOT_HOME` |
+
+主动模式下主臂的 `/joystick_info` 会 remap 到 `/leader/joystick_info`，LeRobot 订阅它：夹爪作为 action，其他指令码缓存后由 `send_action` 统一发布；被动录制不 remap，由主臂直接驱动从臂。
 
 `record.sh --root` 是存储根目录；直接调用 `onero-h1-record-episode --root` 也是根目录。
 原生 `lerobot-* --dataset.root` 和直接调用 `onero-h1-replay-episode --root` 则是完整数据集目录。
@@ -289,8 +290,11 @@ Shell 的 record/replay/viz 脚本默认使用 `~/lerobot_datasets`，自定义�
 
 | 遥操类型 | 左臂 | 右臂 | 夹爪 |
 |---|---|---|---|
-| `homogeneous`（默认） | `/left/joint_states` | `/right/joint_states` | `/joystick_info`（`Int32`） |
+| `homogeneous`（默认） | `/left/joint_states` | `/right/joint_states` | `/leader/joystick_info`（主动模式，`Int32`） |
 | `vr` | `/left_joint_states` | `/right_joint_states` | `/vr/*/gripper/open_ratio`（`Float32`） |
+
+表中的夹爪话题是**主臂发布、LeRobot 订阅**的 action 输入；LeRobot 发往从臂的夹爪指令固定为
+`/joystick_info`。被动录制时主臂不 remap，输入话题回退为 `/joystick_info`。
 
 需要覆盖默认值时使用：
 
@@ -322,11 +326,22 @@ ros2 topic pub /stop_recording std_msgs/msg/Bool "data: true" -1
 - **主动控制**（默认）：把 `/record_data` remap 到 `/leader/arm_data`，
   避免与 LeRobot 的控制循环同时控制从臂。
 
-启动后发送 `/joystick_info` 的 `20` 进入遥操，按配置等待短暂稳定时间后自动开始，无需 Enter 确认。
+启动后发送 `20` 进入遥操，按配置等待短暂稳定时间后自动开始，无需 Enter 确认。
 退出时保持当前姿态，不发送 `21`、不等待回位；当前没有 `--no-confirm` 参数。
-`/joystick_info` 不会被 remap，它同时承载遥操握手和夹爪命令。
 
-> 如果主臂程序已在运行，自动启动会跳过，本次 remap 不会生效；请先停止旧实例。
+主动控制时同时 remap 两个话题，避免与 LeRobot 抢占：
+`/record_data` → `/leader/arm_data`，`/joystick_info` → `/leader/joystick_info`。
+LeRobot 订阅 `/leader/joystick_info`：`100–299` 更新夹爪 action（用于录制），
+其他数值（升降、底盘、回位等）只保留最新一个；两者都由 `send_action` 在值变化时发布到 `/joystick_info`，
+与 LeRobot 的标准动作链路保持一致。
+因此抬升/底盘/夹爪的更新频率等于控制循环频率：原生遥操 100Hz；自研录制与原生录制都是单循环，
+控制频率等于 `--fps`（默认 30Hz）。
+回放和 rollout 没有主臂在环，夹爪仍由 `send_action` 发布，且只在编码值变化时发送。
+遥操握手 `20` 同时发到 `/joystick_info`（从臂订阅）和 `/leader/joystick_info`（主臂订阅）。
+被动录制不 remap，主臂直接在 `/joystick_info` 上驱动从臂，LeRobot 不下发动作。
+VR 遥操不启动主臂，直接订阅 VR 话题，由 LeRobot 发布 `/joystick_info`。
+
+> 主动控制检测到已在运行的主臂程序时，会先停止旧实例，再按本次 remap 重新启动；被动录制不会停止已有实例。
 > VR 遥操（`--teleop-type vr`）直接订阅 VR 话题，不自动启动主臂程序。
 
 ## 回放录制的 Episode
@@ -446,8 +461,9 @@ bash scripts/run_sim_train_rollout.sh
 自动关闭主臂节点启动与遥操握手，输出 Kalman 需显式开启。
 指南提供独立的真实观测无动作检查；原有 rollout 命令仍保留原生加载行为。
 
-Rollout 不需要启动遥操程序：策略模型取代 Teleoperator 生成 action。真机运行时必须停止其他会向
-`/record_data` 或 `/joystick_info` 发布控制命令的节点，保证每个控制话题只有一个预期发布者。
+Rollout 不需要启动遥操程序：策略模型取代 Teleoperator 生成 action。主动模式下主臂已把
+`/record_data`、`/joystick_info` remap 到 `/leader/*`；真机运行时仍需确认没有其他节点向
+`/record_data` 或 `/joystick_info` 发布控制命令。
 
 ### 1. 准备兼容的 checkpoint
 

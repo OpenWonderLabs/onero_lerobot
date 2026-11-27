@@ -71,11 +71,18 @@ class OneroH1Config(RobotConfig):
         default_factory=lambda: os.environ.get("ONERO_H1_ARM_NODE_MODE", "record")
     )
 
-    # Teleop state handshake on /joystick_info: 20 = enter teleop. Exit does not
-    # send a "back" command, so the arms keep their current pose.
-    # The same topic also carries gripper commands (100-299).
+    # Teleop state handshake: 20 = enter teleop. Exit does not send a "back"
+    # command, so the arms keep their current pose. Active leader mode remaps
+    # the leader's /joystick_info to /leader/joystick_info, so the handshake is
+    # published to both topics (leader + follower); passive mode uses only
+    # /joystick_info. When joystick_passthrough is enabled this topic is also
+    # the incoming stream for lift/base/reset codes.
     teleop_mode_control: bool = True
-    teleop_mode_topic: str = "/joystick_info"
+    teleop_mode_topic: str = field(
+        default_factory=lambda: os.environ.get(
+            "ONERO_H1_LEADER_JOYSTICK_TOPIC", "/joystick_info"
+        )
+    )
     teleop_mode_enter_value: int = 20
     # Seconds to wait after the ``20`` handshake before the control loop starts,
     # giving the arms time to enter teleop mode (replaces the old Enter prompt).
@@ -135,9 +142,20 @@ class OneroH1Config(RobotConfig):
         in ("1", "true", "yes")
     )
 
-    # Whether to publish gripper commands via /joystick_info (Int32) when send_action is True.
-    # Default onero_leader behavior; disable with --no-gripper-action.
+    # Whether to publish gripper commands via /joystick_info (Int32) when
+    # send_action is True. Standard path: send_action publishes the gripper
+    # from the teleop action, at the control-loop rate.
     send_gripper_action: bool = True
+
+    # Active homogeneous teleop only: keep the latest non-gripper Int32 code
+    # from the remapped leader stream (teleop_mode_topic) and publish it from
+    # send_action on the follower command topic, only when it changes.
+    joystick_passthrough: bool = field(
+        default_factory=lambda: os.environ.get(
+            "ONERO_H1_JOYSTICK_PASSTHROUGH", "0"
+        ).lower()
+        in ("1", "true", "yes")
+    )
 
     # Optional output filtering. Native LeRobot keeps ownership of action
     # chunking/RTC; this filter runs once per published position command.

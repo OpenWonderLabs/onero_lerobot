@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -90,17 +91,31 @@ def test_record_data_publishes_legacy_low_latency_protocol():
 
 def test_lerobot_teleoperate_defaults_to_100fps_without_overriding_user_value(monkeypatch):
     # configure_for_command sets process-wide defaults; isolate the test so
-    # later tests constructing OneroH1Config see the real defaults.
+    # later tests constructing OneroH1Config see the real defaults. delenv alone
+    # does not record keys that are already absent, so install a sentinel first.
     for key in (
         "ONERO_H1_ARM_NODE_MODE",
         "ONERO_H1_AUTO_TELEOP",
         "ONERO_H1_SEND_ACTION",
+        "ONERO_H1_LEADER_JOYSTICK_TOPIC",
+        "ONERO_H1_JOYSTICK_PASSTHROUGH",
     ):
-        monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
 
     argv = ["onero-h1-lerobot-teleoperate", "--robot.type=onero_h1"]
     configure_for_command(argv)
     assert argv[-1] == "--fps=100"
+    assert os.environ["ONERO_H1_LEADER_JOYSTICK_TOPIC"] == "/leader/joystick_info"
+    assert os.environ["ONERO_H1_JOYSTICK_PASSTHROUGH"] == "1"
+
+    for key in ("ONERO_H1_JOYSTICK_PASSTHROUGH", "ONERO_H1_LEADER_JOYSTICK_TOPIC"):
+        monkeypatch.delenv(key)
+
+    argv = ["onero-h1-lerobot-teleoperate", "--teleop.teleop_type=vr"]
+    configure_for_command(argv)
+    assert os.environ["ONERO_H1_JOYSTICK_PASSTHROUGH"] == "0"
+    assert os.environ["ONERO_H1_LEADER_JOYSTICK_TOPIC"] == "/leader/joystick_info"
 
     argv = ["onero-h1-lerobot-teleoperate", "--fps=60"]
     configure_for_command(argv)
@@ -109,6 +124,46 @@ def test_lerobot_teleoperate_defaults_to_100fps_without_overriding_user_value(mo
     argv = ["onero-h1-lerobot-teleoperate", "--fps", "120"]
     configure_for_command(argv)
     assert argv == ["onero-h1-lerobot-teleoperate", "--fps", "120"]
+
+
+def test_teleop_mode_remaps_leader_gripper_topic():
+    from onero_h1_lerobot.arm_node import LEADER_JOYSTICK_TOPIC, resolve_remaps
+
+    assert dict(resolve_remaps("teleop")) == {
+        "/record_data": "/leader/arm_data",
+        "/joystick_info": LEADER_JOYSTICK_TOPIC,
+    }
+    assert resolve_remaps("record") == []
+
+
+def test_teleop_handshake_reaches_leader_and_follower_topics():
+    class _Publisher:
+        def __init__(self):
+            self.messages = []
+
+        def get_subscription_count(self):
+            return 1
+
+        def publish(self, message):
+            self.messages.append(message.data)
+
+    class _Int32:
+        def __init__(self):
+            self.data = None
+
+    client = H1RosClient.__new__(H1RosClient)
+    client.config = SimpleNamespace(
+        teleop_mode_topic="/leader/joystick_info",
+        gripper_command_topic="/joystick_info",
+    )
+    client.ros = SimpleNamespace(Int32=_Int32)
+    client._pub_teleop_mode = _Publisher()
+    client._pub_teleop_mode_follower = _Publisher()
+
+    client.publish_teleop_mode(20, wait_s=0.0)
+
+    assert client._pub_teleop_mode.messages == [20]
+    assert client._pub_teleop_mode_follower.messages == [20]
 
 
 def test_new_recording_session_gets_timestamped_repo_id(tmp_path):

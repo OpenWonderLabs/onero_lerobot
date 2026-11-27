@@ -169,7 +169,13 @@ class H1RosClient:
         self._pub_head = None
         self._pub_base = None
         self._pub_gripper = None
+        self._last_gripper_cmd: tuple[int, int] | None = None
+        self._pub_joystick_passthrough = None
+        self._latest_joystick_code: int | None = None
+        self._joystick_code_dirty = False
+        self._last_joystick_code_sent: int | None = None
         self._pub_teleop_mode = None
+        self._pub_teleop_mode_follower = None
         self._subscriptions: list[Any] = []
         self._callback_groups: list[Any] = []
 
@@ -224,6 +230,14 @@ class H1RosClient:
             self._pub_teleop_mode = self.node.create_publisher(
                 self.ros.Int32, self.config.teleop_mode_topic, 10
             )
+            # In active leader mode the leader listens on the remapped topic
+            # while the follower keeps listening on /joystick_info, so the
+            # handshake must be published to both.
+            self._pub_teleop_mode_follower = None
+            if self.config.gripper_command_topic != self.config.teleop_mode_topic:
+                self._pub_teleop_mode_follower = self.node.create_publisher(
+                    self.ros.Int32, self.config.gripper_command_topic, 10
+                )
         if not self.config.send_action:
             return
         arm_command_mode = self.config.arm_command_mode.lower()
@@ -260,6 +274,13 @@ class H1RosClient:
             )
         if self.config.use_gripper:
             self._pub_gripper = self.node.create_publisher(
+                self.ros.Int32, self.config.gripper_command_topic, 10
+            )
+        if (
+            self.config.joystick_passthrough
+            and self.config.gripper_command_topic != self.config.teleop_mode_topic
+        ):
+            self._pub_joystick_passthrough = self.node.create_publisher(
                 self.ros.Int32, self.config.gripper_command_topic, 10
             )
 
@@ -332,6 +353,19 @@ class H1RosClient:
                     self.config.right_gripper_pose_topic,
                     self._on_right_gripper_pose,
                     10,
+                )
+            )
+
+        if (
+            self.config.joystick_passthrough
+            and self.config.teleop_mode_topic != self.config.gripper_command_topic
+        ):
+            self._subscriptions.append(
+                self.node.create_subscription(
+                    self.ros.Int32,
+                    self.config.teleop_mode_topic,
+                    self._on_leader_joystick_code,
+                    100,
                 )
             )
 
@@ -434,6 +468,14 @@ class H1RosClient:
             self._right_gripper_state = float(msg.data) / 255.0
             self._stamp("right_gripper")
             self._stamp("gripper")
+
+    def _on_leader_joystick_code(self, msg: Any) -> None:
+        """Keep the latest non-gripper leader code (lift/base/reset)."""
+        value = int(msg.data)
+        if value == 20 or 100 <= value < 300:
+            return
+        self._latest_joystick_code = value
+        self._joystick_code_dirty = True
 
     def _on_left_gripper_pose(self, msg: Any) -> None:
         with self._lock:
@@ -728,17 +770,42 @@ class H1RosClient:
         msg.angular.z = float(wz)
         self._pub_base.publish(msg)
 
+    def publish_pending_joystick_codes(self) -> None:
+        """Publish the latest leader code, only when it changed.
+
+        Like the gripper, at most one message per send_action call; codes that
+        were superseded between control ticks are dropped.
+        """
+        if self._pub_joystick_passthrough is None or self.ros is None:
+            return
+        if not self._joystick_code_dirty:
+            return
+        self._joystick_code_dirty = False
+        value = self._latest_joystick_code
+        if value is None or value == self._last_joystick_code_sent:
+            return
+        self._last_joystick_code_sent = value
+        msg = self.ros.Int32()
+        msg.data = value
+        self._pub_joystick_passthrough.publish(msg)
+
     def publish_gripper(self, left_pos: float, right_pos: float) -> None:
         """Publish gripper commands via /joystick_info (Int32).
 
         Matches the onero-local-backend (onero-h-c11) gripper protocol:
         - left  = int(left_pos  * 100 + 100), range [0, 99] → 100-199
         - right = int(right_pos * 100 + 200), range [0, 99] → 200-299
+
+        Only publishes when the encoded values change, so an unchanged gripper
+        is not re-sent on every control tick.
         """
         if self._pub_gripper is None or self.ros is None:
             return
         left_val = int(max(0.0, min(1.0, float(left_pos))) * 100.0 + 100.0)
         right_val = int(max(0.0, min(1.0, float(right_pos))) * 100.0 + 200.0)
+        if (left_val, right_val) == self._last_gripper_cmd:
+            return
+        self._last_gripper_cmd = (left_val, right_val)
         msg = self.ros.Int32()
         msg.data = left_val
         self._pub_gripper.publish(msg)
@@ -752,36 +819,48 @@ class H1RosClient:
         wait_s: float = 5.0,
         repeats: int = 1,
     ) -> None:
-        """Publish a teleop state handshake value on the mode topic.
+        """Publish a teleop state handshake value on the mode topic(s).
 
-        ``/joystick_info`` is also used for gripper commands (100-299); value
-        ``20`` is the enter-teleop handshake understood by both arms.
-        Publishing the handshake several times makes the leader arm re-run its
-        enter action, so a single message is the default.
+        Value ``20`` is the enter-teleop handshake. In active leader mode the
+        leader arm listens on the remapped topic (``/leader/joystick_info``)
+        while the follower still listens on ``/joystick_info``, so the handshake
+        is published to both. Publishing it several times makes the leader arm
+        re-run its enter action, so a single message is the default.
         """
         if self._pub_teleop_mode is None or self.ros is None:
             return
 
+        publishers = [self._pub_teleop_mode]
+        topics = [self.config.teleop_mode_topic]
+        if self._pub_teleop_mode_follower is not None:
+            publishers.append(self._pub_teleop_mode_follower)
+            topics.append(self.config.gripper_command_topic)
+
         deadline = time.monotonic() + max(0.0, wait_s)
-        while (
-            self._pub_teleop_mode.get_subscription_count() == 0
-            and time.monotonic() < deadline
-        ):
+        while time.monotonic() < deadline:
+            if all(pub.get_subscription_count() > 0 for pub in publishers):
+                break
             time.sleep(0.1)
 
-        if self._pub_teleop_mode.get_subscription_count() == 0:
+        missing = [
+            topic
+            for topic, pub in zip(topics, publishers)
+            if pub.get_subscription_count() == 0
+        ]
+        if missing:
             _logger.warning(
                 "遥操模式话题 %s 暂无订阅者，仍尝试发送 %d",
-                self.config.teleop_mode_topic,
+                ", ".join(missing),
                 value,
             )
 
         for _ in range(max(1, repeats)):
-            msg = self.ros.Int32()
-            msg.data = int(value)
-            self._pub_teleop_mode.publish(msg)
+            for pub in publishers:
+                msg = self.ros.Int32()
+                msg.data = int(value)
+                pub.publish(msg)
             time.sleep(0.2)
-        _logger.info("已发送遥操模式指令 %d -> %s", value, self.config.teleop_mode_topic)
+        _logger.info("已发送遥操模式指令 %d -> %s", value, ", ".join(topics))
 
     def _warn_stale(self, key: str) -> None:
         """Warn if data for a key hasn't been received recently (debounced)."""
@@ -852,6 +931,11 @@ class H1RosClient:
             self.executor.remove_node(self.node)
 
         self._connected = False
+        self._last_gripper_cmd = None
+        self._latest_joystick_code = None
+        self._joystick_code_dirty = False
+        self._last_joystick_code_sent = None
+        self._pub_joystick_passthrough = None
         if self.executor is not None:
             self.executor.shutdown(timeout_sec=2.0)
         if self._spin_thread is not None:

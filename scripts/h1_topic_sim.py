@@ -84,6 +84,7 @@ class H1TopicSimulator(Node):
         camera_fps: float,
         cameras: bool,
         leader: bool,
+        leader_joystick_topic: str = "/leader/joystick_info",
         mujoco_model: str | None = None,
         viewer: bool = False,
     ) -> None:
@@ -92,6 +93,7 @@ class H1TopicSimulator(Node):
         self.camera_fps = max(float(camera_fps), 0.1)
         self.cameras_enabled = cameras
         self.leader_enabled = leader
+        self.leader_joystick_topic = leader_joystick_topic
         self.state = SimState()
         self._lock = threading.RLock()
         self._last_camera_time = -1.0
@@ -123,7 +125,7 @@ class H1TopicSimulator(Node):
 
         self.pub_leader_left = self.create_publisher(JointState, "/left/joint_states", 10)
         self.pub_leader_right = self.create_publisher(JointState, "/right/joint_states", 10)
-        self.pub_leader_gripper = self.create_publisher(Int32, "/joystick_info", 10)
+        self.pub_leader_gripper = self.create_publisher(Int32, self.leader_joystick_topic, 10)
 
         self.camera_publishers: dict[str, object] = {}
         if cameras:
@@ -453,6 +455,14 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Publish a synthetic homogeneous leader trajectory; use lerobot-teleoperate to drive the follower",
     )
+    parser.add_argument(
+        "--leader-joystick-topic",
+        default="/leader/joystick_info",
+        help=(
+            "Topic for synthetic leader gripper commands (default: /leader/joystick_info, "
+            "matching the active leader remap). Use /joystick_info for passive direct-link mode."
+        ),
+    )
     parser.add_argument("--mujoco-model", default=None, help="Use the given MuJoCo XML model as the dynamics backend")
     parser.add_argument("--viewer", action="store_true", help="Open the interactive MuJoCo viewer")
     return parser.parse_args()
@@ -466,6 +476,7 @@ def main() -> None:
         args.camera_fps,
         not args.no_cameras,
         args.leader,
+        leader_joystick_topic=args.leader_joystick_topic,
         mujoco_model=args.mujoco_model,
         viewer=args.viewer,
     )

@@ -21,7 +21,6 @@ usage() {
     echo "  --passive                 被动录制，不下发控制指令（默认主动控制）"
     echo "  --teleop-type TYPE        遥操类型：homogeneous（默认，主臂）或 vr"
     echo "  --no-gripper              禁用夹爪 action 订阅（无夹爪话题时使用）"
-    echo "  --no-gripper-action       不向 /joystick_info 发布夹爪指令"
     echo "  --root PATH               数据集本地存储路径（默认 ~/lerobot_datasets）"
     echo "  --id ID                   机器人 ID（默认 onero_h1）"
     echo "  --action-left-arm-topic    左臂 action topic（默认 /left/joint_states；VR 为 /left_joint_states）"
@@ -61,7 +60,6 @@ ACTION_GRIPPER_TOPIC=""
 ACTION_LEFT_GRIPPER_TOPIC=""
 ACTION_RIGHT_GRIPPER_TOPIC=""
 NO_GRIPPER=""
-NO_GRIPPER_ACTION=""
 FINALIZE=""
 ROOT=""
 ROBOT_ID=""
@@ -83,7 +81,6 @@ while [[ $# -gt 0 ]]; do
             [[ "$2" == "homogeneous" || "$2" == "vr" ]] || { echo "[错误] 仅支持 --teleop-type homogeneous|vr"; exit 1; }
             TELEOP_TYPE="$2"; shift 2 ;;
         --no-gripper)             NO_GRIPPER="--no-gripper"; shift ;;
-        --no-gripper-action)      NO_GRIPPER_ACTION="--no-gripper-action"; shift ;;
         --root)                   ROOT="$2"; shift 2 ;;
         --id)                     ROBOT_ID="$2"; shift 2 ;;
         --action-left-arm-topic)  ACTION_LEFT_TOPIC="$2"; shift 2 ;;
@@ -145,7 +142,6 @@ CMD="$CMD --cameras $CAMERAS"
 [ -n "$NO_CAMERAS" ] && CMD="$CMD $NO_CAMERAS"
 [ -n "$PASSIVE" ] && CMD="$CMD $PASSIVE"
 [ -n "$NO_GRIPPER" ] && CMD="$CMD $NO_GRIPPER"
-[ -n "$NO_GRIPPER_ACTION" ] && CMD="$CMD $NO_GRIPPER_ACTION"
 [ -n "$ROBOT_ID" ] && CMD="$CMD --id $ROBOT_ID"
 [ -n "$FINALIZE" ] && CMD="$CMD $FINALIZE"
 

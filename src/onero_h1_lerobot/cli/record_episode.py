@@ -11,7 +11,20 @@ import time
 from datetime import datetime
 
 from onero_h1_lerobot import OneroH1Config, OneroH1Robot
+from onero_h1_lerobot.arm_node import LEADER_JOYSTICK_TOPIC
 from onero_h1_lerobot.teleoperator import OneroH1RosJointTeleop, OneroH1RosJointTeleopConfig
+
+
+def _precise_sleep(seconds: float) -> None:
+    """Match LeRobot's record loop timing (precise_sleep when available)."""
+    if seconds <= 0:
+        return
+    try:
+        from lerobot.utils.robot_utils import precise_sleep
+    except Exception:
+        time.sleep(seconds)
+        return
+    precise_sleep(seconds)
 
 
 def resolve_dataset_target(
@@ -207,7 +220,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--action-gripper-topic",
         default=None,
-        help="Gripper action topic (default: /joystick_info)",
+        help=(
+            "Homogeneous gripper action input topic (published by the leader arm, "
+            "subscribed by LeRobot). Defaults to /leader/joystick_info in active "
+            "mode and /joystick_info in passive recording."
+        ),
     )
     parser.add_argument(
         "--action-left-gripper-topic",
@@ -223,17 +240,6 @@ def parse_args() -> argparse.Namespace:
         "--no-gripper",
         action="store_true",
         help="Disable gripper action subscription (use when gripper topic is not available)",
-    )
-    parser.add_argument(
-        "--no-gripper-action",
-        action="store_true",
-        help="Do not publish gripper commands to /joystick_info.",
-    )
-    parser.add_argument(
-        "--control-hz",
-        type=float,
-        default=None,
-        help="Control publish frequency in Hz. Defaults to 100; only used in active mode.",
     )
     parser.add_argument(
         "--stop-topic",
@@ -254,6 +260,11 @@ def main() -> None:
         ) from None
 
     camera_names = tuple(name.strip() for name in args.cameras.split(",") if name.strip())
+    # Active leader-follower control remaps the leader's /joystick_info to
+    # /leader/joystick_info; LeRobot subscribes there for recording/actions and
+    # republishes on the standard /joystick_info channel. Passive recording and
+    # VR leave the leader topic untouched.
+    leader_remapped = args.teleop_type != "vr" and not args.passive
     config = OneroH1Config(
         id=args.id,
         use_cameras=not args.no_cameras,
@@ -262,11 +273,11 @@ def main() -> None:
         # The leader arm program is only used by homogeneous teleop; VR reads
         # from the headset topics instead.
         auto_start_arm_node=args.teleop_type != "vr",
-        # Active control is the default; passive recording starts the leader
-        # normally without remapping its command topic.
-        arm_node_mode="record" if args.passive else "teleop",
-        # onero_leader gripper behavior: publish Int32 commands by default.
-        send_gripper_action=not args.no_gripper_action,
+        arm_node_mode="teleop" if leader_remapped else "record",
+        teleop_mode_topic=LEADER_JOYSTICK_TOPIC if leader_remapped else "/joystick_info",
+        # Active homogeneous: buffer lift/base/reset codes from the remapped
+        # leader topic and publish them from send_action.
+        joystick_passthrough=leader_remapped,
     )
     robot = OneroH1Robot(config)
 
@@ -277,6 +288,9 @@ def main() -> None:
         use_head=False,
         use_base_velocity_action=False,
         use_gripper=not args.no_gripper,
+        # Active homogeneous teleop reads the leader's remapped gripper topic;
+        # passing an empty value lets the teleop-type default apply.
+        gripper_topic=LEADER_JOYSTICK_TOPIC if leader_remapped else "",
     )
     # 手动覆盖默认话题（如果用户指定了）
     if args.action_left_arm_topic:
@@ -296,12 +310,6 @@ def main() -> None:
     action_features = hw_to_dataset_features(teleop.action_features, "action")
     dataset_features = {**obs_features, **action_features}
 
-    create_kwargs = {
-        "fps": args.fps,
-        "features": dataset_features,
-        "robot_type": robot.name,
-        "use_videos": not args.no_cameras,
-    }
     dataset_home = args.root or os.environ.get(
         "HF_LEROBOT_HOME",
         os.path.join(os.path.expanduser("~"), "lerobot_datasets"),
@@ -309,7 +317,21 @@ def main() -> None:
     repo_id, dataset_root = resolve_dataset_target(
         args.repo_id, dataset_home, resume=args.resume, no_stamp=args.no_stamp
     )
-    create_kwargs["repo_id"] = repo_id
+
+    # Match lerobot-record's dataset writer settings. With video/image writes on
+    # the calling thread (image_writer_threads=0) each camera image is PNG-encoded
+    # synchronously inside add_frame(), which drops the 30 Hz loop to ~10 Hz.
+    # Native uses 4 writer threads per camera.
+    num_cameras = len(getattr(robot, "cameras", {}) or {})
+    create_kwargs = {
+        "repo_id": repo_id,
+        "root": str(dataset_root),
+        "fps": args.fps,
+        "features": dataset_features,
+        "robot_type": robot.name,
+        "use_videos": not args.no_cameras,
+        "image_writer_threads": 0 if args.no_cameras else max(1, 4 * num_cameras),
+    }
 
     if args.resume:
         _logger.info("继续录制已有数据集: %s，检查 feature 兼容性...", dataset_root)
@@ -380,47 +402,9 @@ def main() -> None:
         previous_sigint = _install_stop_on_sigint(stop_event)
 
         with teleop:
-            # ── Control frequency ──────────────────────────────────────────
-            # Homogeneous teleop needs high-frequency control (100 Hz) for
-            # smooth motion, matching the original leader arm's publish rate.
-            # Recording stays at the configured fps to keep dataset size
-            # manageable.  The control loop runs in a background thread,
-            # continuously sending the latest teleop action to the robot.
-            if args.control_hz is not None:
-                control_hz = args.control_hz
-            elif args.teleop_type == "homogeneous":
-                control_hz = 100.0
-            else:
-                control_hz = float(args.fps)
-            control_period = 1.0 / max(control_hz, 1.0)
-
-            sent_action_ref: list[dict | None] = [None]
-            sent_action_lock = threading.Lock()
-
-            def _control_loop() -> None:
-                while not stop_event.is_set():
-                    loop_start = time.perf_counter()
-                    try:
-                        action = teleop.get_action()
-                        if not args.passive:
-                            action = robot.send_action(action)
-                        with sent_action_lock:
-                            sent_action_ref[0] = dict(action)
-                    except Exception:
-                        _logger.exception("Control loop error")
-                    elapsed = time.perf_counter() - loop_start
-                    sleep_s = control_period - elapsed
-                    if sleep_s > 0:
-                        time.sleep(sleep_s)
-
-            if not args.passive:
-                control_thread = threading.Thread(
-                    target=_control_loop, name="control_loop", daemon=True,
-                )
-                control_thread.start()
-                _logger.info("Control loop started at %.0f Hz (recording at %d fps)", control_hz, args.fps)
-
-            # ── Recording loop (fixed fps) ────────────────────────────────
+            # ── Recording loop (single loop, same as native lerobot-record) ──
+            # Observation, action, send_action and dataset write all happen at
+            # the configured fps, so control frequency == dataset frequency.
             i = 0
             while True:
                 if stop_event.is_set():
@@ -432,37 +416,40 @@ def main() -> None:
 
                 start = time.perf_counter()
                 obs = robot.get_observation()
-                if not args.passive:
-                    with sent_action_lock:
-                        action = sent_action_ref[0] if sent_action_ref[0] is not None else teleop.get_action()
-                else:
-                    action = teleop.get_action()
-
                 observation_frame = build_dataset_frame(dataset.features, obs, prefix="observation")
+
+                # Same order as lerobot-record: record the teleop action that is
+                # sent (pre-clip), then forward it to the robot.
+                action = teleop.get_action()
+                if not args.passive:
+                    robot.send_action(action)
+
                 action_frame = build_dataset_frame(dataset.features, action, prefix="action")
                 dataset.add_frame({**observation_frame, **action_frame, "task": args.task})
 
                 sleep_s = period - (time.perf_counter() - start)
-                if sleep_s > 0:
-                    time.sleep(sleep_s)
+                if sleep_s < 0:
+                    _logger.warning(
+                        "Record loop is running slower (%.1f Hz) than target %d Hz; "
+                        "frames may be dropped and motion may be unstable.",
+                        1.0 / max(time.perf_counter() - start, 1e-9),
+                        args.fps,
+                    )
+                _precise_sleep(max(sleep_s, 0.0))
 
                 i += 1
                 if frame_count is not None:
                     if i % max(1, args.fps) == 0:
                         _logger.info("Recorded frame %d/%d (%.1fs)", i, frame_count, i * period)
-                    print(f"Recorded frame {i}/{frame_count}", end="\r")
+                        print(f"Recorded frame {i}/{frame_count}", end="\r")
                 else:
                     if i % (args.fps * 5) == 0:
                         _logger.info("Recorded frame %d (%.1fs)", i, i * period)
-                    print(f"Recorded frame {i} ({i * period:.1f}s)  |  Publish to {args.stop_topic} to stop", end="\r")
+                    if i % max(1, args.fps) == 0:
+                        print(f"Recorded frame {i} ({i * period:.1f}s)  |  Publish to {args.stop_topic} to stop", end="\r")
 
-            # ── Stop control thread before disconnecting ──────────────────
-            # Set the event unconditionally so the stop-topic subscriber also
-            # exits cleanly in passive mode.
+            # Let the stop-topic subscriber exit cleanly.
             stop_event.set()
-            if not args.passive:
-                control_thread.join(timeout=2.0)
-                _logger.info("Control loop stopped")
 
         # The recording loop is done; restore the default Ctrl+C behavior.
         signal.signal(signal.SIGINT, previous_sigint)

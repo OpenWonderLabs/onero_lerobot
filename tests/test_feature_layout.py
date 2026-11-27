@@ -87,6 +87,18 @@ def test_model_outputs_route_to_the_correct_28_value_packet_and_grippers(vector)
     assert client._pub_gripper.messages == [137, 281]
 
 
+def test_gripper_commands_are_only_published_when_values_change():
+    robot, client = make_robot(send_action=True)
+    action = dict(zip(MODEL_ORDER, MODEL_VALUES, strict=True))
+    robot.send_action(action)
+    robot.send_action(dict(action))
+    assert client._pub_gripper.messages == [137, 281]
+
+    action["left_gripper.pos"] = 0.42
+    robot.send_action(action)
+    assert client._pub_gripper.messages == [137, 281, 142, 281]
+
+
 def test_receive_only_mode_never_publishes_mapped_actions():
     robot, client = make_robot(send_action=False)
     robot.send_action({"action": MODEL_VALUES})
@@ -116,6 +128,32 @@ def test_teleop_converts_real_callback_values_to_the_model_order():
     action = teleop.get_action()
     assert tuple(action) == MODEL_ORDER
     assert list(action.values()) == pytest.approx(MODEL_VALUES)
+
+
+def test_leader_lift_base_codes_are_published_from_send_action():
+    client = H1RosClient(OneroH1Config())
+    client.ros = SimpleNamespace(Int32=Message)
+    client._pub_joystick_passthrough = Publisher()
+
+    client._on_leader_joystick_code(SimpleNamespace(data=20))
+    client._on_leader_joystick_code(SimpleNamespace(data=137))
+    client._on_leader_joystick_code(SimpleNamespace(data=301))
+    client._on_leader_joystick_code(SimpleNamespace(data=21))
+    assert client._pub_joystick_passthrough.messages == []
+
+    # Only the latest code is sent, and only once per change.
+    client.publish_pending_joystick_codes()
+    assert client._pub_joystick_passthrough.messages == [21]
+    client.publish_pending_joystick_codes()
+    assert client._pub_joystick_passthrough.messages == [21]
+
+    client._on_leader_joystick_code(SimpleNamespace(data=21))
+    client.publish_pending_joystick_codes()
+    assert client._pub_joystick_passthrough.messages == [21]
+
+    client._on_leader_joystick_code(SimpleNamespace(data=305))
+    client.publish_pending_joystick_codes()
+    assert client._pub_joystick_passthrough.messages == [21, 305]
 
 
 @pytest.mark.parametrize(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -15,16 +16,24 @@ DEVICE_PATHS = ("/dev/ttyMasterCANL", "/dev/ttyMasterCANR")
 PROCESS_MARKER = "armcontrol/lib/armcontrol/arm_record_node"
 
 
+# 主臂 remap 后的夹爪/遥操握手话题，避免与 LeRobot 发布的 /joystick_info 抢占。
+LEADER_JOYSTICK_TOPIC = "/leader/joystick_info"
+
+
 def resolve_remaps(mode: str) -> list[tuple[str, str]]:
     """Return ROS remaps for the homogeneous leader arm program.
 
-    In ``teleop`` mode the leader must not publish ``/record_data`` while
-    LeRobot's control loop is also publishing it, so that output is redirected.
-    ``/joystick_info`` is intentionally not remapped: it carries the ``20``
-    teleop handshake and the gripper command chain.
+    In ``teleop`` mode LeRobot owns the follower command path, so both the arm
+    command and the gripper/handshake channel are redirected: the leader must
+    not publish ``/record_data`` or ``/joystick_info`` while LeRobot's control
+    loop publishes them. LeRobot subscribes to ``/leader/joystick_info``, records
+    the gripper action, and forwards it on the standard ``/joystick_info`` topic.
     """
     if mode == "teleop":
-        return [("/record_data", "/leader/arm_data")]
+        return [
+            ("/record_data", "/leader/arm_data"),
+            ("/joystick_info", LEADER_JOYSTICK_TOPIC),
+        ]
     return []
 
 
@@ -105,28 +114,77 @@ class ArmNodeLauncher:
                 return False
             time.sleep(0.1)
 
-    def is_running(self) -> bool:
+    def _running_pids(self) -> list[int]:
+        """Return PIDs of running leader arm programs (excluding this process)."""
         try:
             result = subprocess.run(
                 ["pgrep", "-f", PROCESS_MARKER],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
                 check=False,
             )
         except FileNotFoundError:
-            return False
-        return result.returncode == 0
+            return []
+        pids: list[int] = []
+        for token in result.stdout.split():
+            try:
+                pid = int(token)
+            except ValueError:
+                continue
+            if pid != os.getpid():
+                pids.append(pid)
+        return pids
+
+    def is_running(self) -> bool:
+        return bool(self._running_pids())
+
+    def _terminate_existing(self) -> bool:
+        """Stop an already-running leader so it can restart with this remap set."""
+        pids = self._running_pids()
+        if not pids:
+            return True
+        _logger.warning(
+            "检测到已在运行的主臂程序 (pid=%s)，先停止再按本次 remap 重新启动",
+            ", ".join(str(pid) for pid in pids),
+        )
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                _logger.error("无权限停止主臂程序 pid=%d", pid)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not self._running_pids():
+                _logger.info("已停止旧主臂程序，等待其释放设备后重新启动")
+                return True
+            time.sleep(0.1)
+
+        for pid in self._running_pids():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if not self._running_pids():
+                return True
+            time.sleep(0.1)
+
+        _logger.error("无法停止已有主臂程序，跳过自动启动")
+        return False
 
     def start(self) -> bool:
         if self.is_running():
-            if self._remaps:
-                _logger.warning(
-                    "主臂程序已在运行，当前实例未应用本次 remap；"
-                    "如需遥操，请先停止已有实例再重新启动"
-                )
-            else:
+            if not self._remaps:
                 _logger.info("主臂程序已在运行，跳过自动启动")
-            return False
+                return False
+            if not self._terminate_existing():
+                return False
+            # Give the old instance a moment to release ROS topics and serial devices.
+            time.sleep(0.5)
 
         executable = shutil.which(self._executable)
         if executable is None:

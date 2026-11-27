@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -25,7 +26,8 @@ class OneroH1RosJointTeleopConfig(TeleoperatorConfig):
     are matched by name; otherwise positions are matched by order.
 
     Supported teleop types:
-    - homogeneous: /left/joint_states, /right/joint_states, /joystick_info (Int32)
+    - homogeneous: /left/joint_states, /right/joint_states, and the leader gripper
+      input on /leader/joystick_info (active remap) or /joystick_info (passive)
     - vr: /left_joint_states, /right_joint_states, VR gripper topics (Float32)
     """
 
@@ -53,7 +55,7 @@ class OneroH1RosJointTeleopConfig(TeleoperatorConfig):
     head_topic: str = "/head/joint_states"
     base_velocity_topic: str = "/teleop/cmd_vel"
 
-    # Gripper action (homogeneous: Int32 /joystick_info; vr: Float32 topics)
+    # Gripper action input (homogeneous: Int32 leader topic; vr: Float32 topics)
     use_gripper: bool = True
     gripper_topic: str = ""
     left_gripper_topic: str = ""
@@ -87,7 +89,7 @@ class OneroH1RosJointTeleopConfig(TeleoperatorConfig):
             self._apply_defaults(
                 left_arm="/left/joint_states",
                 right_arm="/right/joint_states",
-                gripper="/joystick_info",
+                gripper=os.environ.get("ONERO_H1_LEADER_JOYSTICK_TOPIC", "/joystick_info"),
             )
         elif self.teleop_type == "vr":
             self._apply_defaults(
@@ -474,7 +476,7 @@ class OneroH1RosJointTeleop(Teleoperator):
 
     def _on_gripper(self, msg: Any) -> None:
         """Handle gripper action from joystick_info (Int32)."""
-        command = msg.data
+        command = int(msg.data)
         with self._lock:
             if 100 <= command < 200:
                 self._action["left_gripper.pos"] = (command - 100) / 100.0
