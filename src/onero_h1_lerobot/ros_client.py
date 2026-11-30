@@ -23,6 +23,10 @@ class RosImportError(RuntimeError):
     pass
 
 
+class _CameraGeometryError(RuntimeError):
+    """Raised when a received frame cannot be mapped onto the configured shape."""
+
+
 def _quaternion_to_euler(x: float, y: float, z: float, w: float) -> tuple[float, float, float]:
     """Convert quaternion to roll, pitch, yaw."""
     sinr_cosp = 2.0 * (w * x + y * z)
@@ -160,6 +164,8 @@ class H1RosClient:
         self._image_condition = threading.Condition(self._lock)
         self._image_decoder_threads: list[threading.Thread] = []
         self._stop_image_decoders = False
+        self._decode_backend: str | None = None
+        self._cuda_decode_failures = 0
         self._stamps: dict[str, float] = {}
 
         self._pub_left_arm = None
@@ -501,7 +507,46 @@ class H1RosClient:
             self._image_condition.notify_all()
         self._camera_frame_counts[camera_name] = self._camera_frame_counts.get(camera_name, 0) + 1
 
-    def _decode_compressed_image(self, camera_name: str, data: bytes) -> np.ndarray | None:
+    def _select_decode_backend(self) -> str:
+        if self._decode_backend is not None:
+            return self._decode_backend
+
+        requested = (self.config.camera_decode_device or "auto").strip().lower()
+        if requested not in ("auto", "cuda", "cpu"):
+            _logger.warning("Unknown camera_decode_device=%r, falling back to 'auto'", requested)
+            requested = "auto"
+
+        # Do the (potentially slow) torch import / CUDA init outside the client
+        # lock so DDS callbacks are not blocked during startup.
+        backend = "cpu"
+        if requested != "cpu":
+            try:
+                import torch
+                from torchvision.io import decode_jpeg  # noqa: F401
+
+                if torch.cuda.is_available():
+                    backend = "cuda"
+                elif requested == "cuda":
+                    _logger.warning(
+                        "camera_decode_device=cuda requested but CUDA is unavailable; "
+                        "using CPU decode"
+                    )
+            except Exception as exc:
+                if requested == "cuda":
+                    _logger.warning(
+                        "camera_decode_device=cuda requested but torch/torchvision CUDA "
+                        "decode is unavailable (%s); using CPU decode", exc,
+                    )
+
+        if self._decode_backend is None:
+            self._decode_backend = backend
+            if backend == "cuda":
+                _logger.info("Camera JPEG decode backend: CUDA (nvJPEG), CPU fallback enabled")
+            else:
+                _logger.info("Camera JPEG decode backend: CPU (OpenCV)")
+        return self._decode_backend
+
+    def _decode_jpeg_cpu(self, camera_name: str, data: bytes) -> np.ndarray | None:
         try:
             import cv2
         except Exception as exc:  # pragma: no cover - depends on optional OpenCV runtime
@@ -517,26 +562,99 @@ class H1RosClient:
         if image_bgr is None:
             _logger.warning("Failed to decode image for camera '%s'", camera_name)
             return None
-        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        return cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
 
-        if self.config.resize_camera_images:
-            shape = self.config.camera_shapes.get(camera_name)
-            if shape is not None:
-                height, width, _channels = shape
-                if self.config.require_ready_observations:
-                    source_height, source_width = image_rgb.shape[:2]
-                    if (
-                        source_height * width != source_width * height
-                        or height > source_height or width > source_width
-                    ):
-                        _logger.error(
-                            "Camera %s geometry %sx%s cannot be transported as %sx%s "
-                            "without stretching or upscaling",
-                            camera_name, source_height, source_width, height, width,
-                        )
-                        return None
-                if image_rgb.shape[:2] != (height, width):
-                    image_rgb = cv2.resize(image_rgb, (width, height), interpolation=cv2.INTER_AREA)
+    def _decode_jpeg_cuda(
+        self, camera_name: str, data: bytes, target_size: tuple[int, int] | None
+    ) -> np.ndarray:
+        import torch
+        from torchvision.io import ImageReadMode, decode_jpeg
+
+        # decode_jpeg always takes the encoded bytes on CPU and returns RGB.
+        encoded = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+        rgb = decode_jpeg(encoded, mode=ImageReadMode.RGB, device="cuda")
+
+        # Downscale on the GPU so only the target-size frame crosses the bus.
+        if target_size is not None:
+            height, width = target_size
+            source_height, source_width = int(rgb.shape[-2]), int(rgb.shape[-1])
+            if self.config.require_ready_observations and (
+                source_height * width != source_width * height
+                or height > source_height
+                or width > source_width
+            ):
+                _logger.error(
+                    "Camera %s geometry %sx%s cannot be transported as %sx%s "
+                    "without stretching or upscaling",
+                    camera_name, source_height, source_width, height, width,
+                )
+                raise _CameraGeometryError(camera_name)
+            if (source_height, source_width) != (height, width):
+                rgb = (
+                    torch.nn.functional.interpolate(
+                        rgb.unsqueeze(0).float(), size=(height, width), mode="area"
+                    )
+                    .squeeze(0)
+                    .round_()
+                    .clamp_(0, 255)
+                    .to(torch.uint8)
+                )
+
+        return rgb.permute(1, 2, 0).contiguous().cpu().numpy()
+
+    def _decode_compressed_image(self, camera_name: str, data: bytes) -> np.ndarray | None:
+        shape = (
+            self.config.camera_shapes.get(camera_name)
+            if self.config.resize_camera_images
+            else None
+        )
+        target_size = (shape[0], shape[1]) if shape is not None else None
+        image_rgb = None
+        resized_on_gpu = False
+        if self._select_decode_backend() == "cuda":
+            try:
+                image_rgb = self._decode_jpeg_cuda(camera_name, data, target_size)
+                resized_on_gpu = target_size is not None
+            except _CameraGeometryError:
+                return None
+            except Exception as exc:
+                self._cuda_decode_failures += 1
+                if self._cuda_decode_failures >= 3:
+                    self._decode_backend = "cpu"
+                    _logger.error(
+                        "CUDA JPEG decode failed %d times (%s); permanently falling back to CPU",
+                        self._cuda_decode_failures, exc,
+                    )
+                else:
+                    _logger.warning(
+                        "CUDA JPEG decode failed for camera '%s' (%s); using CPU for this frame",
+                        camera_name, exc,
+                    )
+                image_rgb = None
+
+        if image_rgb is None:
+            image_rgb = self._decode_jpeg_cpu(camera_name, data)
+        if image_rgb is None:
+            return None
+
+        if shape is not None and not resized_on_gpu:
+            height, width, _channels = shape
+            if self.config.require_ready_observations:
+                source_height, source_width = image_rgb.shape[:2]
+                if (
+                    source_height * width != source_width * height
+                    or height > source_height or width > source_width
+                ):
+                    _logger.error(
+                        "Camera %s geometry %sx%s cannot be transported as %sx%s "
+                        "without stretching or upscaling",
+                        camera_name, source_height, source_width, height, width,
+                    )
+                    return None
+            if image_rgb.shape[:2] != (height, width):
+                import cv2
+
+                image_rgb = cv2.resize(image_rgb, (width, height), interpolation=cv2.INTER_AREA)
 
         return image_rgb
 
@@ -566,23 +684,15 @@ class H1RosClient:
 
     def _image_decoder_loop(self, camera_name: str) -> None:
         last_decoded_stamp: float | None = None
-        decode_hz = float(self.config.camera_decode_hz)
-        period_s = 1.0 / decode_hz if decode_hz > 0.0 else 0.0
-        next_decode_at = 0.0
         while True:
             with self._image_condition:
                 while not self._stop_image_decoders:
                     stamp = self._compressed_image_stamps.get(camera_name)
                     data = self._compressed_images.get(camera_name)
-                    now = time.monotonic()
                     if stamp is not None and data is not None and stamp != last_decoded_stamp:
-                        if period_s <= 0.0 or now >= next_decode_at:
-                            break
-                        timeout_s = max(0.0, next_decode_at - now)
-                    else:
-                        timeout_s = 0.5
+                        break
 
-                    self._image_condition.wait(timeout=timeout_s)
+                    self._image_condition.wait(timeout=0.5)
 
                 if self._stop_image_decoders:
                     return
@@ -596,8 +706,6 @@ class H1RosClient:
 
             with self._image_condition:
                 last_decoded_stamp = stamp
-                if period_s > 0.0:
-                    next_decode_at = time.monotonic() + period_s
                 if image is None:
                     continue
                 self._images[camera_name] = image

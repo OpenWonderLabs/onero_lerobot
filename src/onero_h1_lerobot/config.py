@@ -177,9 +177,11 @@ class OneroH1Config(RobotConfig):
     # Deployment opt-in: reject missing/stale feedback and camera geometry that
     # would stretch the received frame. The guarded PI05 CLI enables this.
     require_ready_observations: bool = False
-    # Each camera keeps only the latest compressed ROS frame in the adapter.
-    # Decoding runs asynchronously at this maximum rate; set <= 0 for no explicit cap.
-    camera_decode_hz: float = 30.0
+    # Each camera keeps only the latest compressed ROS frame in the adapter and
+    # decodes every received frame asynchronously (no rate cap).
+    # Image decode backend: "auto" (CUDA when available, else CPU), "cuda"
+    # (also falls back to CPU if CUDA is unavailable/broken), or "cpu".
+    camera_decode_device: str = "auto"
     camera_subscription_depth: int = 10
     camera_warmup_frames: int = 5
 
