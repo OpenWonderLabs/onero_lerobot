@@ -56,8 +56,10 @@ class ActionFilter:
 
     @staticmethod
     def validate(action: dict[str, float]) -> None:
-        if not all(math.isfinite(value) for value in action.values()):
-            raise ValueError("action contains non-finite values")
+        non_finite = {key: value for key, value in action.items() if not math.isfinite(value)}
+        if non_finite:
+            detail = ", ".join(f"{key}={value}" for key, value in non_finite.items())
+            raise ValueError(f"action contains non-finite values: {detail}")
 
     def apply(self, action: dict[str, float], observation: dict[str, object]) -> dict[str, float]:
         # Validate the complete command before changing any filter state.

@@ -166,6 +166,9 @@ class H1RosClient:
         self._stop_image_decoders = False
         self._decode_backend: str | None = None
         self._cuda_decode_failures = 0
+        # Per-thread CUDA memory pools used by the GPU decode path. Kept alive
+        # until every decoder thread has stopped (see _stop_image_decoder_threads).
+        self._gpu_decode_pools: dict[int, Any] = {}
         self._stamps: dict[str, float] = {}
 
         self._pub_left_arm = None
@@ -525,7 +528,13 @@ class H1RosClient:
                 from torchvision.io import decode_jpeg  # noqa: F401
 
                 if torch.cuda.is_available():
-                    backend = "cuda"
+                    if hasattr(torch.cuda, "MemPool") and hasattr(torch.cuda, "use_mem_pool"):
+                        backend = "cuda"
+                    else:
+                        _logger.warning(
+                            "CUDA JPEG decode disabled: torch.cuda.MemPool is unavailable; "
+                            "using CPU decode so decoder allocations cannot be reused by inference"
+                        )
                 elif requested == "cuda":
                     _logger.warning(
                         "camera_decode_device=cuda requested but CUDA is unavailable; "
@@ -564,43 +573,65 @@ class H1RosClient:
             return None
         return cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
 
+    def _gpu_decode_scope(self) -> Any:
+        """Run CUDA decode/allocation inside a per-thread memory pool.
+
+        Torch's CUDA JPEG decode releases its blocks back into the default
+        caching allocator when the decode thread finishes; a concurrent policy
+        inference can then reuse a block whose async copy is still in flight,
+        which produced all-NaN action batches. Decoding inside a per-thread
+        MemPool keeps those blocks away from the inference allocator. Pools are
+        only destroyed after every decoder thread has stopped, because freeing
+        a pool while another thread is inside ``use_mem_pool`` trips a c10
+        internal assertion.
+        """
+        import torch
+
+        ident = threading.get_ident()
+        pool = self._gpu_decode_pools.get(ident)
+        if pool is None:
+            pool = torch.cuda.MemPool()
+            self._gpu_decode_pools[ident] = pool
+        return torch.cuda.use_mem_pool(pool)
+
     def _decode_jpeg_cuda(
         self, camera_name: str, data: bytes, target_size: tuple[int, int] | None
     ) -> np.ndarray:
         import torch
         from torchvision.io import ImageReadMode, decode_jpeg
 
-        # decode_jpeg always takes the encoded bytes on CPU and returns RGB.
-        encoded = torch.frombuffer(bytearray(data), dtype=torch.uint8)
-        rgb = decode_jpeg(encoded, mode=ImageReadMode.RGB, device="cuda")
+        with self._gpu_decode_scope():
+            # decode_jpeg always takes the encoded bytes on CPU and returns RGB.
+            encoded = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+            rgb = decode_jpeg(encoded, mode=ImageReadMode.RGB, device="cuda")
 
-        # Downscale on the GPU so only the target-size frame crosses the bus.
-        if target_size is not None:
-            height, width = target_size
-            source_height, source_width = int(rgb.shape[-2]), int(rgb.shape[-1])
-            if self.config.require_ready_observations and (
-                source_height * width != source_width * height
-                or height > source_height
-                or width > source_width
-            ):
-                _logger.error(
-                    "Camera %s geometry %sx%s cannot be transported as %sx%s "
-                    "without stretching or upscaling",
-                    camera_name, source_height, source_width, height, width,
-                )
-                raise _CameraGeometryError(camera_name)
-            if (source_height, source_width) != (height, width):
-                rgb = (
-                    torch.nn.functional.interpolate(
-                        rgb.unsqueeze(0).float(), size=(height, width), mode="area"
+            # Downscale on the GPU so only the target-size frame crosses the bus.
+            if target_size is not None:
+                height, width = target_size
+                source_height, source_width = int(rgb.shape[-2]), int(rgb.shape[-1])
+                if self.config.require_ready_observations and (
+                    source_height * width != source_width * height
+                    or height > source_height
+                    or width > source_width
+                ):
+                    _logger.error(
+                        "Camera %s geometry %sx%s cannot be transported as %sx%s "
+                        "without stretching or upscaling",
+                        camera_name, source_height, source_width, height, width,
                     )
-                    .squeeze(0)
-                    .round_()
-                    .clamp_(0, 255)
-                    .to(torch.uint8)
-                )
+                    raise _CameraGeometryError(camera_name)
+                if (source_height, source_width) != (height, width):
+                    rgb = (
+                        torch.nn.functional.interpolate(
+                            rgb.unsqueeze(0).float(), size=(height, width), mode="area"
+                        )
+                        .squeeze(0)
+                        .round_()
+                        .clamp_(0, 255)
+                        .to(torch.uint8)
+                    )
 
-        return rgb.permute(1, 2, 0).contiguous().cpu().numpy()
+            return rgb.permute(1, 2, 0).contiguous().cpu().numpy()
 
     def _decode_compressed_image(self, camera_name: str, data: bytes) -> np.ndarray | None:
         shape = (
@@ -678,9 +709,18 @@ class H1RosClient:
         with self._image_condition:
             self._stop_image_decoders = True
             self._image_condition.notify_all()
-        for thread in self._image_decoder_threads:
+        threads = list(self._image_decoder_threads)
+        for thread in threads:
             thread.join(timeout=2.0)
         self._image_decoder_threads.clear()
+        if any(thread.is_alive() for thread in threads):
+            _logger.warning(
+                "Image decoder thread still running after 2s; keeping GPU decode pools alive"
+            )
+            return
+        # No decoder thread is inside `use_mem_pool` anymore, so the pools can be
+        # destroyed safely (freeing one while in use aborts the process).
+        self._gpu_decode_pools.clear()
 
     def _image_decoder_loop(self, camera_name: str) -> None:
         last_decoded_stamp: float | None = None
@@ -1024,7 +1064,9 @@ class H1RosClient:
         return dict(self._camera_fps_cache)
 
     def disconnect(self) -> None:
-        if not self._connected:
+        # Also clean up when connect() failed after starting the decoders:
+        # abandoned decode threads keep GPU decode pools alive until exit.
+        if not self._connected and not self._image_decoder_threads:
             return
 
         _logger.info("H1RosClient disconnecting...")
