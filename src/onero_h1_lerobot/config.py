@@ -161,7 +161,7 @@ class OneroH1Config(RobotConfig):
     # chunking/RTC; this filter runs once per published position command.
     action_filter: str = "none"
     action_filter_fps: float = 30.0
-    kalman_filter_grippers: bool = True
+    kalman_filter_grippers: bool = False
     kalman_process_variance: float = 0.5
     kalman_threshold: float = 0.075
     kalman_jump_variance: float = 15.0
