@@ -15,6 +15,14 @@ def run_verified_rollout(cfg):
     if version("lerobot") != "0.6.1":
         raise RuntimeError("Guarded native PI05 rollout is qualified for LeRobot 0.6.1")
     checkpoint = prepare_pi05_rollout(cfg)
+    temporal = getattr(cfg, "temporal_smoothing", False)
+    blend_steps = getattr(cfg, "linear_blend_steps", 0)
+    if temporal or blend_steps:
+        from onero_h1_lerobot.pi05_blend import validate_blend_config
+
+        validate_blend_config(cfg)
+        if temporal:
+            blend_steps = cfg.min_smooth_steps
     init_logging()
     handler = ProcessSignalHandler(use_threads=True, display_pid=False)
     context = None
@@ -34,6 +42,10 @@ def run_verified_rollout(cfg):
         verified = True
         strategy = create_strategy(cfg.strategy)
         strategy.setup(context)
+        if blend_steps:
+            from onero_h1_lerobot.pi05_blend import install_blend_queue
+
+            install_blend_queue(context.policy.inference, blend_steps, temporal=temporal)
         strategy.run(context)
     except KeyboardInterrupt:
         logging.info("Interrupted by user")
@@ -58,17 +70,16 @@ def run_verified_rollout(cfg):
 
 def main():
     from lerobot.configs import parser
-    from lerobot.rollout import RolloutConfig
     from lerobot.utils.import_utils import register_third_party_plugins
 
     import onero_h1_lerobot  # noqa: F401
+    from onero_h1_lerobot.pi05_blend import PI05RolloutConfig
 
     register_third_party_plugins()
 
-    # Keep the upstream config/parser and all strategy/inference implementations.
     # No future annotations: the parser must receive the actual config class.
     @parser.wrap()
-    def run(cfg: RolloutConfig):
+    def run(cfg: PI05RolloutConfig):
         run_verified_rollout(cfg)
 
     run()
