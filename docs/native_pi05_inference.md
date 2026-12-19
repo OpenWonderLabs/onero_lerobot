@@ -87,10 +87,62 @@ onero-h1-pi05-rollout \
 | `--robot.kalman_process_variance` | 0.5 | 位置/速度过程噪声 |
 | `--robot.kalman_threshold` | 0.075 | 相邻目标变化超过该值时切换测量噪声 |
 | `--robot.kalman_jump_variance` | 15.0 | 跳变时的测量噪声；普通步骤使用 7.5 |
+| `--robot.kalman_filter_grippers` | true | 设为 false 时只滤双臂，直接使用原夹爪目标 |
 
 严格入口自动按原生实际命令频率设置滤波步长，包括 `interpolation_multiplier`。
 普通 `lerobot-rollout` 也可使用 `--robot.action_filter=kalman`，但需让
 `--robot.action_filter_fps` 与实际命令频率一致；它不会因此获得严格权重核验。
+
+## 关闭 RTC 的异步线性过渡
+
+在 `onero-h1-pi05-rollout` 中，`--linear_blend_steps` 默认是 0，沿用原生队列。
+使用 50 步动作块时，可以将上面示例的同步推理选项替换为以下参数，先保留无动作模式做检查。
+
+```bash
+--inference.type=rtc --inference.rtc.enabled=false \
+--inference.queue_threshold=16 --linear_blend_steps=6 --use_torch_compile=false
+```
+
+`type=rtc` 选择 LeRobot 后台推理线程，`enabled=false` 关闭去噪过程的 RTC 引导。
+队列剩余 16 步时开始下一次预测。新块就绪后，按推理期间实际取出的步数对齐时序，
+保留旧块前段，混合旧块最后 6 帧和新块同一时刻的双臂绝对关节目标。新块权重从
+1/7 逐帧增加到 6/7，随后完全使用新块。夹爪沿用旧块指令直到旧块结束，切换时直接
+使用新块对应时刻的指令。重叠部分只执行一次，因此预测频率会高于完整拼接 50 步的 FIFO。
+
+30 Hz 下过渡约 200 ms。若剩余旧动作不足 6 帧，用末帧关节目标补足过渡参考。
+队列耗尽时仍可能停顿。混合在反归一化之后、机器人输出限位之前完成，不保证消除抖动。
+仅支持 `base` 策略、关闭编译和 RTC 引导，且要求
+`1 <= linear_blend_steps < queue_threshold < chunk_size / 2`。
+
+如需在上述线性过渡之后继续平滑每一步的双臂目标，可同时添加
+`--robot.action_filter=kalman --robot.kalman_filter_grippers=false`。
+滤波器在动作块之间保持状态，断开重连后从实测位置重新初始化。
+滤波会引入跟随延迟，夹爪保持原时序时应留意手臂到达与抓放是否协调。
+无动作模式会跳过滤波，因此不能用该模式的输出衡量滤波效果。
+
+## 按实际重叠长度做时序平滑
+
+使用以下参数替换固定 6 帧过渡的推理选项。两种过渡方式互斥。
+每块预测 50 步，队列剩余 25 步时开始下一次推理。正常供给时每 25 步推理一次，
+30 Hz 下约为 833 ms 一次。将阈值改回 40 可恢复每 10 步推理一次。
+以下示例只对双臂使用卡尔曼滤波，夹爪不参与滤波。
+
+```bash
+--inference.type=rtc --inference.rtc.enabled=false \
+--inference.queue_threshold=25 --temporal_smoothing=true --min_smooth_steps=8 \
+--robot.action_filter=kalman --robot.kalman_filter_grippers=false \
+--use_torch_compile=false
+```
+
+后台新块返回后，
+按推理期间实际消费的动作数跳过已过期的前缀。从下一步开始，使用旧队列剩余的
+整个动作段过渡。过渡长度为 `min(max(旧块剩余步数, min_smooth_steps), 新块有效步数)`。
+旧块太短时用末帧补足。首帧使用旧目标，末帧使用新目标，中间按索引线性改变权重。
+仅有一帧时用旧目标。旧队列为空时直接采用新块，新块全部过期时保留原队列。
+
+本适配器保留 H1 关节限位，左右一号关节按最短圆弧混合。夹爪直接采用按已消费步数对齐后的
+新块开合目标，不插值、不补帧，也不沿用旧队列尾段，避免高频预取下夹爪相对手臂滞后。
+该模式默认关闭，使用 LeRobot 0.6.1 的本地后台推理线程。
 
 ## RTC、图像与编译的边界
 

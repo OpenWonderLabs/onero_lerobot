@@ -38,9 +38,9 @@ class ActionFilter:
         self._keys = {
             *(f"left_arm.{joint}.pos" for joint in config.left_arm_joint_names),
             *(f"right_arm.{joint}.pos" for joint in config.right_arm_joint_names),
-            "left_gripper.pos",
-            "right_gripper.pos",
         }
+        if config.kalman_filter_grippers:
+            self._keys.update(("left_gripper.pos", "right_gripper.pos"))
         self._circular = {
             f"{side}_arm.{joints[0]}.pos"
             for side, joints in (

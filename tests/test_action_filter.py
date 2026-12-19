@@ -24,6 +24,23 @@ def test_kalman_starts_from_feedback_and_reduces_alternating_noise():
     assert np.std(output[20:]) < np.std(samples[20:]) / 2
 
 
+def test_kalman_can_leave_gripper_timing_unchanged_without_feedback():
+    smoother = ActionFilter(OneroH1Config(action_filter="kalman", kalman_filter_grippers=False))
+    for value in (0.0, 1.0, 0.0):
+        grip = {"left_gripper.pos": value, "right_gripper.pos": 1 - value}
+        result = smoother.apply({KEY: 0.1, **grip}, {KEY: 0.0})
+        assert 0 < result[KEY] < 0.1
+        assert all(result[k] == v for k, v in grip.items())
+    with pytest.raises(ValueError, match="non-finite"):
+        smoother.apply({"left_gripper.pos": math.nan}, {})
+
+
+def test_kalman_still_filters_grippers_by_default():
+    smoother = ActionFilter(OneroH1Config(action_filter="kalman"))
+    grip = "right_gripper.pos"
+    assert 0 < smoother.apply({grip: 1.0}, {grip: 0.0})[grip] < 1
+
+
 def test_circular_joint_does_not_interpolate_across_zero():
     smoother = ActionFilter(OneroH1Config(action_filter="kalman"))
     values = [smoother.apply({KEY: value}, {KEY: 3.13})[KEY] for value in (-3.13, -3.12)]
