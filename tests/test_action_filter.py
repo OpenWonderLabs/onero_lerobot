@@ -24,8 +24,8 @@ def test_kalman_starts_from_feedback_and_reduces_alternating_noise():
     assert np.std(output[20:]) < np.std(samples[20:]) / 2
 
 
-def test_kalman_can_leave_gripper_timing_unchanged_without_feedback():
-    smoother = ActionFilter(OneroH1Config(action_filter="kalman", kalman_filter_grippers=False))
+def test_kalman_leaves_gripper_timing_unchanged_by_default():
+    smoother = ActionFilter(OneroH1Config(action_filter="kalman"))
     for value in (0.0, 1.0, 0.0):
         grip = {"left_gripper.pos": value, "right_gripper.pos": 1 - value}
         result = smoother.apply({KEY: 0.1, **grip}, {KEY: 0.0})
@@ -35,8 +35,8 @@ def test_kalman_can_leave_gripper_timing_unchanged_without_feedback():
         smoother.apply({"left_gripper.pos": math.nan}, {})
 
 
-def test_kalman_still_filters_grippers_by_default():
-    smoother = ActionFilter(OneroH1Config(action_filter="kalman"))
+def test_kalman_can_opt_in_to_filtering_grippers():
+    smoother = ActionFilter(OneroH1Config(action_filter="kalman", kalman_filter_grippers=True))
     grip = "right_gripper.pos"
     assert 0 < smoother.apply({grip: 1.0}, {grip: 0.0})[grip] < 1
 

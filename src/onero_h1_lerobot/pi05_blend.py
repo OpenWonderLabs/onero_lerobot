@@ -1,18 +1,26 @@
 """Optional time-aligned crossfade for native LeRobot 0.6.1 background inference."""
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 from lerobot.policies.rtc.action_queue import ActionQueue
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.rollout import RolloutConfig
+from lerobot.rollout.inference import InferenceEngineConfig, RTCInferenceConfig
 from lerobot.rollout.inference.rtc import RTCInferenceEngine
 
 
 @dataclass
 class PI05RolloutConfig(RolloutConfig):
+    inference: InferenceEngineConfig = field(
+        default_factory=lambda: RTCInferenceConfig(
+            rtc=RTCConfig(enabled=False),
+            queue_threshold=25,
+        )
+    )
     linear_blend_steps: int = 0
-    temporal_smoothing: bool = False
+    temporal_smoothing: bool = True
     min_smooth_steps: int = 8
 
 
